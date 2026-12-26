@@ -35,6 +35,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Optional
 
+BASE_DIR = Path(__file__).resolve().parent
+CSV_DIR = BASE_DIR.parent / "GMAT_CSV"
+
 # ---------------------------------------------------------------------------
 # Constants (architecture §5 — IRT Parameters & Band Mapping)
 # ---------------------------------------------------------------------------
@@ -304,12 +307,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build the GMAT Data Insights question bank from 4 per-category GMAT Club CSV exports."
     )
-    parser.add_argument("--ds", default="DS.csv", help="Data Sufficiency CSV (default: DS.csv)")
-    parser.add_argument("--msr", default="MSR.csv", help="MSR CSV (default: MSR.csv)")
-    parser.add_argument("--tpa", default="TPA.csv", help="Two-Part Analysis CSV (default: TPA.csv)")
-    parser.add_argument("--gt", default="G&T.csv", help="Graphs and Tables CSV (default: G&T.csv)")
-    parser.add_argument("--out-json", default="questions_di_v1.json", help="Output JSON bank path")
-    parser.add_argument("--out-csv", default="gmatclub_clean_di.csv", help="Output cleaned CSV path")
+    parser.add_argument("--ds", default=str(CSV_DIR / "DS.csv"), help="Data Sufficiency CSV (default: GMAT_CSV/DS.csv)")
+    parser.add_argument("--msr", default=str(CSV_DIR / "MSR.csv"), help="MSR CSV (default: GMAT_CSV/MSR.csv)")
+    parser.add_argument("--tpa", default=str(CSV_DIR / "TPA.csv"), help="Two-Part Analysis CSV (default: GMAT_CSV/TPA.csv)")
+    parser.add_argument("--gt", default=str(CSV_DIR / "G&T.csv"), help="Graphs and Tables CSV (default: GMAT_CSV/G&T.csv)")
+    parser.add_argument("--out-json", default=str(BASE_DIR / "questions_di_v1.json"), help="Output JSON bank path")
+    parser.add_argument("--out-csv", default=str(BASE_DIR / "gmatclub_clean_di.csv"), help="Output cleaned CSV path")
     parser.add_argument("--msr-child-count", type=int, default=3,
                          help="Number of sub-questions per MSR prompt (default: 3, per architecture §11)")
     return parser.parse_args()

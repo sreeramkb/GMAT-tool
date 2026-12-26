@@ -1,0 +1,5 @@
+selenium==4.36.0
+undetected-chromedriver==3.5.5
+certifi
+openpyxl
+setuptools; python_version >= "3.12"

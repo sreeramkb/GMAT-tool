@@ -9,14 +9,13 @@ detection), with DI-specific differences per architecture §3 and §11:
   - Blueprint is randomized per session: Standard (75%) or Extended MSR (25%).
   - The "Graphs and Tables" category has Graphics Interpretation / Table
     Analysis sub-quotas tracked independently of the engine's category state.
-  - MSRs are a single GMAT Club page containing multiple (default 3)
-    sub-question answer areas; each sub-answer is collected in sequence and
-    scored via BandedScorerV3.record_msr_response().
+  - MSRs are a single GMAT Club page holding several sub-questions, each with
+    its own Submit; every submission is captured and graded against the page's
+    data-official answers (gcq widget, see engine/dom_scraper.py) and scored
+    via BandedScorerV3.record_msr_response().
 
-NOTE: the MSR sub-question flow is a first attempt built without a live GMAT
-Club MSR page to verify against (per the Quant lesson: selectors that look
-reasonable often don't match the real site). Run with GMAT_SIM_DUMP_DOM=1 set
-and correct the DOM assumptions the same way §13.3 was fixed for Quant.
+All DI question types (DS, Graphs and Tables, MSR, Two-Part Analysis) use the
+gcq widget; verified against live pages on 2026-12-26 with submissions blocked.
 """
 
 from __future__ import annotations
@@ -52,11 +51,11 @@ from engine.banded_scorer_v3 import (  # noqa: E402
 from engine.dom_scraper import (  # noqa: E402
     dump_answer_area_diagnostics,
     inject_feedback_mask,
+    install_gcq_interceptor,
     install_submission_interceptor,
-    read_all_text_verdicts,
     read_dom_timer_seconds,
+    read_gcq_state,
     read_submission_result,
-    read_text_based_verdict,
     scrape_question_stats,
     set_question_context,
 )
@@ -68,6 +67,8 @@ from engine.exclusion import (  # noqa: E402
 )
 from engine.score_report import append_score_report  # noqa: E402
 from engine.error_log import append_wrong_questions  # noqa: E402
+from engine.quotas import prompt_time_budget, scale_quotas  # noqa: E402
+from engine.session_args import parse_session_args  # noqa: E402
 
 try:
     import undetected_chromedriver as uc
@@ -312,12 +313,16 @@ def section_state_from_dict(data: dict) -> SectionState:
 # Prompts
 # ===========================================================================
 
-def prompt_resume() -> bool:
+def prompt_resume(preset: Optional[str] = None) -> bool:
+    if preset is not None:
+        return preset == "yes"
     answer = input("An in-progress session was found. Resume it? [Y/n]: ").strip().lower()
     return answer in ("", "y", "yes")
 
 
-def prompt_start_params() -> float:
+def prompt_start_params(preset: Optional[float] = None) -> float:
+    if preset is not None:
+        return preset
     percentile_raw = input("Starting percentile (default 60): ").strip()
     return float(percentile_raw) if percentile_raw else 60.0
 
@@ -341,16 +346,19 @@ DI_CATEGORY_MENU: Dict[str, str] = {
 }
 
 
-def prompt_category_selection() -> Optional[List[str]]:
+def prompt_category_selection(preset: Optional[str] = None) -> Optional[List[str]]:
     """Ask which DI category/categories to practice. None means "use the official randomized blueprint"."""
-    print("\nWhich DI question types do you want to practice?")
-    print("  [1] Data Sufficiency")
-    print("  [2] Graphs and Tables (Graphics Interpretation + Table Analysis)")
-    print("  [3] Multi-Source Reasoning (MSR)")
-    print("  [4] Two-Part Analysis")
-    print("  [5] All (randomized official blueprint - default)")
-    raw = input("Enter one or more numbers separated by commas (e.g. 1,3), or 5/blank for all: ").strip()
-    if not raw or raw == "5":
+    if preset is None:
+        print("\nWhich DI question types do you want to practice?")
+        print("  [1] Data Sufficiency")
+        print("  [2] Graphs and Tables (Graphics Interpretation + Table Analysis)")
+        print("  [3] Multi-Source Reasoning (MSR)")
+        print("  [4] Two-Part Analysis")
+        print("  [5] All (randomized official blueprint - default)")
+        raw = input("Enter one or more numbers separated by commas (e.g. 1,3), or 5/blank for all: ").strip()
+    else:
+        raw = preset.strip()
+    if not raw or raw == "5" or raw.lower() == "all":
         return None
 
     selected: List[str] = []
@@ -365,9 +373,25 @@ def prompt_category_selection() -> Optional[List[str]]:
     return selected
 
 
-def prompt_question_count(default: int) -> int:
-    raw = input(f"Number of questions (default {default}): ").strip()
-    return int(raw) if raw else default
+def prompt_question_count(default: int, preset: Optional[int] = None) -> int:
+    if preset is not None and preset >= 1:
+        return preset
+    while True:
+        raw = input(f"Number of questions (default {default}): ").strip()
+        if not raw:
+            return default
+        if raw.isdigit() and int(raw) >= 1:
+            return int(raw)
+        print("Please enter a whole number of at least 1.")
+
+
+def split_graphs_and_tables(category_quotas: Dict[str, int]) -> Dict[str, int]:
+    """Graphics Interpretation / Table Analysis sub-quotas for a given Graphs and Tables quota."""
+    gt_quota = category_quotas.get(GRAPHS_AND_TABLES_CATEGORY)
+    if gt_quota is None:
+        return {}
+    graphics = gt_quota // 2
+    return {"Graphics Interpretation": graphics, "Table Analysis": gt_quota - graphics}
 
 
 def build_custom_blueprint(
@@ -380,15 +404,7 @@ def build_custom_blueprint(
         cat: base + (1 if i < remainder else 0)
         for i, cat in enumerate(selected_categories)
     }
-
-    subtopic_quotas: Dict[str, int] = {}
-    if GRAPHS_AND_TABLES_CATEGORY in category_quotas:
-        gt_quota = category_quotas[GRAPHS_AND_TABLES_CATEGORY]
-        graphics = gt_quota // 2
-        subtopic_quotas = {
-            "Graphics Interpretation": graphics,
-            "Table Analysis": gt_quota - graphics,
-        }
+    subtopic_quotas = split_graphs_and_tables(category_quotas)
 
     label = ", ".join(f"{cat} {qty}" for cat, qty in category_quotas.items())
     print(f"Custom blueprint: {label}")
@@ -422,8 +438,8 @@ def filter_by_subtopic_quota(
     return result
 
 
-def wait_for_answer(driver, dump_tag: str = "", use_text_verdict: bool = False) -> Optional[dict]:
-    """Use a tool-managed per-question timer and capture the page selection without clicking the site's timer."""
+def wait_for_answer(driver, dump_tag: str = "") -> Optional[dict]:
+    """Use a tool-managed per-question timer and capture the Submit press (see install_gcq_interceptor)."""
     deadline = time.monotonic() + ANSWER_WAIT_TIMEOUT_SECONDS
     print(f"Question timer started: {ANSWER_WAIT_TIMEOUT_SECONDS}s")
     elapsed = 0.0
@@ -432,18 +448,6 @@ def wait_for_answer(driver, dump_tag: str = "", use_text_verdict: bool = False) 
     announced_selection = False
 
     while time.monotonic() < deadline:
-        if use_text_verdict:
-            # Two-Part Analysis uses GMAT Club's newer "Submit Answer" format,
-            # which reveals correctness as a plain text banner rather than via
-            # the click-driven #timer_abcde widget (DS/Quant still use that).
-            text_verdict = read_text_based_verdict(driver)
-            if text_verdict is not None:
-                return {
-                    "was_correct": text_verdict["was_correct"],
-                    "selected_choice": None,
-                    "correct_choice": None,
-                }
-
         result = read_submission_result(driver)
 
         if result is not None and result.get("was_correct") is not None:
@@ -492,9 +496,9 @@ def prompt_manual_correctness() -> bool:
     return answer.startswith("y")
 
 
-def resolve_single_answer(driver, dump_tag: str = "", use_text_verdict: bool = False) -> bool:
+def resolve_single_answer(driver, dump_tag: str = "") -> bool:
     """Wait for one answer submission and return whether it was correct."""
-    result = wait_for_answer(driver, dump_tag=dump_tag, use_text_verdict=use_text_verdict)
+    result = wait_for_answer(driver, dump_tag=dump_tag)
     stats = None
     if result is not None:
         selected = result.get("selected_choice")
@@ -518,22 +522,17 @@ def resolve_single_answer(driver, dump_tag: str = "", use_text_verdict: bool = F
 
 
 MSR_MAX_SUBQUESTIONS_SAFETY_CAP = 10  # sanity bound in case detection loops indefinitely
-MSR_IDLE_TIMEOUT_SECONDS = 90.0  # stop watching for more sub-questions after this much inactivity
+MSR_IDLE_TIMEOUT_SECONDS = 120.0  # stop watching for more sub-questions after this much inactivity
+MSR_PAGE_TIMEOUT_SECONDS = 1500  # per MSR page (all its sub-questions)
 
 
 def run_msr_question(driver, question: dict) -> List[Tuple[int, bool]]:
     """Collect answers for each MSR sub-question on the same page (architecture §11).
 
-    GMAT Club presents all MSR sub-questions as separate answer areas on one
-    page, using the same "Submit Answer" + text-banner UI as TPA/Graphs and
-    Tables (confirmed live) - not the click-driven #timer_abcde widget. The
-    number of sub-questions varies per prompt (3 or more), so instead of a
-    fixed count (or asking the user after each one), this watches the page's
-    running count of "Your answer is correct/incorrect" banners and treats
-    any increase as a newly-answered sub-question - comparing counts (rather
-    than just checking "does a banner exist") is what avoids re-reading a
-    stale banner left over from an already-answered sub-question. It stops
-    automatically once no new banner appears for a while.
+    Every sub-question has its own Submit button; each press is captured and
+    graded by the gcq interceptor (all answer groups of the sub-question must
+    match the official answers). The set ends once every sub-question on the
+    page has been submitted, or after MSR_IDLE_TIMEOUT_SECONDS of inactivity.
     """
     fallback_difficulty = question["difficulty_index"]
     known_difficulties = question.get("msr_child_difficulty_indices", [])
@@ -541,25 +540,32 @@ def run_msr_question(driver, question: dict) -> List[Tuple[int, bool]]:
 
     set_question_context(driver, question["url"])
     install_submission_interceptor(driver)
+    install_gcq_interceptor(driver)
 
     print("Watching this page for MSR sub-question submissions "
-          "(answer each one on the page - no need to confirm in between)...")
+          "(pick answers and press Submit on each sub-question)...")
 
-    deadline = time.monotonic() + ANSWER_WAIT_TIMEOUT_SECONDS
+    deadline = time.monotonic() + MSR_PAGE_TIMEOUT_SECONDS
     last_progress_at = time.monotonic()
     seen_count = 0
 
     while time.monotonic() < deadline and len(children) < MSR_MAX_SUBQUESTIONS_SAFETY_CAP:
-        verdicts = read_all_text_verdicts(driver)
-        if len(verdicts) > seen_count:
-            for verdict in verdicts[seen_count:]:
+        state = read_gcq_state(driver)
+        answered = state["results"]
+        if len(answered) > seen_count:
+            for entry in answered[seen_count:]:
                 idx = len(children)
+                was_correct = entry.get("was_correct")
+                if was_correct is None:
+                    was_correct = prompt_manual_correctness()
                 difficulty_index = known_difficulties[idx] if idx < len(known_difficulties) else fallback_difficulty
-                children.append((difficulty_index, verdict["was_correct"]))
+                children.append((difficulty_index, bool(was_correct)))
                 print(f"Detected sub-question {idx + 1} verdict: "
-                      f"{'CORRECT' if verdict['was_correct'] else 'WRONG'}")
-            seen_count = len(verdicts)
+                      f"{'CORRECT' if was_correct else 'WRONG'}")
+            seen_count = len(answered)
             last_progress_at = time.monotonic()
+            if state["expected"] and len(children) >= state["expected"]:
+                break
         elif children and (time.monotonic() - last_progress_at) >= MSR_IDLE_TIMEOUT_SECONDS:
             print(f"No new sub-question detected for {int(MSR_IDLE_TIMEOUT_SECONDS)}s - "
                   f"assuming this MSR set is complete.")
@@ -585,11 +591,12 @@ def run_question_loop(
     diagnostics_log: List[dict],
     subtopic_quotas: Dict[str, int],
     subtopic_answered: Dict[str, int],
+    time_budget_seconds: float,
 ) -> float:
     section = scorer.section
 
     while section.question_index < section.total_questions:
-        remaining_seconds = TIME_BUDGET_SECONDS - elapsed_thinking_seconds
+        remaining_seconds = time_budget_seconds - elapsed_thinking_seconds
         if remaining_seconds <= 0:
             print("Time expired.")
             break
@@ -615,6 +622,7 @@ def run_question_loop(
             question_id=question["id"],
         )
         install_submission_interceptor(driver)
+        install_gcq_interceptor(driver)
         print("Using the tool timer; GMAT Club timer start is intentionally skipped to keep the current question open.")
 
         if os.environ.get("GMAT_SIM_DUMP_DOM") == "1":
@@ -630,10 +638,7 @@ def run_question_loop(
             was_correct = all(correct for _, correct in children)
             scorer.record_msr_response(question["category"], children)
         else:
-            # TPA and Graphs and Tables use GMAT Club's newer "Submit Answer"
-            # UI (text-banner verdict); DS still uses the click-driven widget.
-            uses_text_verdict_ui = question["category"] in ("Two-Part Analysis", GRAPHS_AND_TABLES_CATEGORY)
-            was_correct = resolve_single_answer(driver, use_text_verdict=uses_text_verdict_ui)
+            was_correct = resolve_single_answer(driver)
             scorer.record_response(question, was_correct)
 
         stats = scrape_question_stats(driver)
@@ -669,6 +674,7 @@ def run_question_loop(
             "elapsed_thinking_seconds": elapsed_thinking_seconds,
             "diagnostics_log": diagnostics_log,
             "section_state": section_state_to_dict(section),
+            "time_budget_seconds": time_budget_seconds,
             "subtopic_quotas": subtopic_quotas,
             "subtopic_answered": subtopic_answered,
         })
@@ -806,6 +812,7 @@ def finalize_and_report(
 
 def main() -> None:
     print("=== GMAT Focus Data Insights Section (V3 Hybrid Engine) ===")
+    args = parse_session_args()
 
     resumed_state = load_active_session()
     session_id: str
@@ -815,12 +822,13 @@ def main() -> None:
     subtopic_quotas: Dict[str, int]
     subtopic_answered: Dict[str, int]
 
-    if resumed_state and prompt_resume():
+    if resumed_state and prompt_resume(args.resume):
         session_id = resumed_state["session_id"]
         served_ids = set(resumed_state["served_ids"])
         elapsed_thinking_seconds = resumed_state["elapsed_thinking_seconds"]
         diagnostics_log = resumed_state["diagnostics_log"]
         section = section_state_from_dict(resumed_state["section_state"])
+        time_budget_seconds = resumed_state.get("time_budget_seconds", TIME_BUDGET_SECONDS)
         subtopic_quotas = resumed_state.get("subtopic_quotas", dict(STANDARD_SUBTOPIC_QUOTAS))
         subtopic_answered = resumed_state.get("subtopic_answered", {})
     else:
@@ -830,14 +838,18 @@ def main() -> None:
         elapsed_thinking_seconds = 0.0
         diagnostics_log = []
         subtopic_answered = {}
-        starting_percentile = prompt_start_params()
-        selected_categories = prompt_category_selection()
+        starting_percentile = prompt_start_params(args.percentile)
+        selected_categories = prompt_category_selection(args.categories)
+        total_questions = prompt_question_count(TOTAL_QUESTIONS, args.count)
         if selected_categories is None:
             category_quotas, subtopic_quotas = choose_blueprint()
-            total_questions = TOTAL_QUESTIONS
+            if total_questions != TOTAL_QUESTIONS:
+                category_quotas = scale_quotas(category_quotas, total_questions)
+                subtopic_quotas = split_graphs_and_tables(category_quotas)
+                print("Scaled blueprint: " + ", ".join(f"{c} {q}" for c, q in category_quotas.items()))
         else:
-            total_questions = prompt_question_count(TOTAL_QUESTIONS)
             category_quotas, subtopic_quotas = build_custom_blueprint(selected_categories, total_questions)
+        time_budget_seconds = prompt_time_budget(total_questions, TOTAL_QUESTIONS, TIME_BUDGET_SECONDS, args.minutes)
         section = new_section_state(
             section_name=SECTION_NAME,
             category_quotas=category_quotas,
@@ -859,7 +871,7 @@ def main() -> None:
             elapsed_thinking_seconds = run_question_loop(
                 driver, scorer, bank, ledger, session_id, served_ids,
                 elapsed_thinking_seconds, diagnostics_log,
-                subtopic_quotas, subtopic_answered,
+                subtopic_quotas, subtopic_answered, time_budget_seconds,
             )
             run_review_phase(driver, diagnostics_log)
             final_result = finalize_and_report(scorer, session_id, diagnostics_log, elapsed_thinking_seconds)

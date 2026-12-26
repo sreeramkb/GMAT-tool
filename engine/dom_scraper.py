@@ -34,6 +34,51 @@ a[href*='difficulty' i] {
     position: absolute !important;
     left: -9999px !important;
 }
+
+/* "gcq" question widget: hide the result panel, per-choice labels/stats and "last time" chip,
+   and strip the correct/wrong colouring GMAT Club adds to choices after Submit. */
+[class*="gc-qw-result"], .gc-qw-last, .gc-q-meta, .gc-q-badge, [class*="gc-q-bar"] {
+    display: none !important;
+}
+
+.gc-q-item .gc-q-correct .gc-q-option, .gc-q-item .gc-q-option.gc-q-correct,
+.gc-q-item .gc-q-wrong .gc-q-option, .gc-q-item .gc-q-option.gc-q-wrong,
+.gc-q-item .gc-q-locked .gc-q-correct .gc-q-option:hover, .gc-q-item .gc-q-locked .gc-q-wrong .gc-q-option:hover {
+    border-color: transparent !important;
+    background: transparent !important;
+}
+
+.gc-q-item .gc-q-correct, .gc-q-item .gc-q-wrong,
+.gc-q-item .gc-q-correct .gc-q-key, .gc-q-item .gc-q-wrong .gc-q-key,
+.gc-q-item .gc-q-correct .gc-q-option-text, .gc-q-item .gc-q-wrong .gc-q-option-text {
+    color: inherit !important;
+    font-weight: normal !important;
+}
+
+.gc-q-item .gc-q-locked .gc-q-correct .gc-q-tick, .gc-q-item .gc-q-locked .gc-q-option.gc-q-correct > .gc-q-tick,
+.gc-q-item .gc-q-locked .gc-q-wrong .gc-q-tick, .gc-q-item .gc-q-locked .gc-q-option.gc-q-wrong > .gc-q-tick {
+    --gcq-tick: #6b7280 !important;
+}
+
+.gc-q-item select.gc-q-select.gc-q-correct, .gc-q-item select.gc-q-select.gc-q-wrong {
+    border-color: revert !important;
+    background-color: revert !important;
+    color: revert !important;
+    font-weight: normal !important;
+    box-shadow: none !important;
+}
+
+.gc-q-item :is(.gc-q-two-part, .gc-q-grid) td.gc-q-correct, .gc-q-item :is(.gc-q-two-part, .gc-q-grid) td.gc-q-wrong {
+    background: transparent !important;
+    box-shadow: none !important;
+}
+
+.gc-q-item :is(.gc-q-two-part, .gc-q-grid) td:is(.gc-q-correct, .gc-q-wrong) input[type="radio"] {
+    appearance: auto !important;
+    background: none !important;
+    width: auto !important;
+    height: auto !important;
+}
 """
 
 _INJECT_MASK_CSS_JS = """
@@ -414,6 +459,95 @@ def read_all_text_verdicts(driver: Any) -> List[Dict[str, Any]]:
     verdict from a stale one left over from an already-answered sub-question."""
     return driver.execute_script(f"return (function() {{ {_READ_ALL_TEXT_VERDICTS_JS} }})();") or []
 
+
+# ---------------------------------------------------------------------------
+# GMAT Club "gcq" question widget (Verbal CR/RC): radio inputs named
+# "q<part>[s<n>]" plus a per-question "Submit" button, no #timer_abcde and no
+# timer_answer(). The official answer ships in the container's data-official
+# attribute ({"<part>": {"s1": "C"}}), so grading is: checked radio at the
+# moment Submit is pressed (click, or Enter) vs data-official.
+# ---------------------------------------------------------------------------
+
+_INSTALL_GCQ_INTERCEPTOR_JS = """
+if (window.__gcq_installed) return;
+window.__gcq_installed = true;
+window.__gcq_results = [];
+
+// One answer per group (radio or dropdown named "q<part>[s<n>]"); null until every group is answered.
+const picks = (item, part) => {
+    const fields = [...item.querySelectorAll('input.gc-q-tick[name^="q' + part + '["], select.gc-q-select[name^="q' + part + '["]')];
+    const names = [...new Set(fields.map(f => f.name))];
+    if (!names.length) return null;
+    const out = [];
+    for (const name of names) {
+        const group = fields.filter(f => f.name === name);
+        const picked = group[0].tagName === 'SELECT' ? group[0] : group.find(f => f.checked);
+        if (!picked || !picked.value) return null;
+        out.push({ section: name.match(/\\[(s\\d+)\\]$/)[1], value: String(picked.value).toUpperCase() });
+    }
+    return out;
+};
+
+const record = (part, item) => {
+    const chosen = picks(item, part);
+    if (!chosen) return;
+    let official = null;
+    try { official = JSON.parse(item.getAttribute('data-official'))[part]; } catch (e) {}
+    const rightFor = (s) => (official && official[s.section] != null) ? String(official[s.section]).toUpperCase() : null;
+    const known = chosen.every(s => rightFor(s) !== null);
+    const entry = {
+        part: part,
+        selected_choice: chosen.map(s => s.value).join(','),
+        correct_choice: known ? chosen.map(rightFor).join(',') : null,
+        was_correct: known ? chosen.every(s => s.value === rightFor(s)) : null,
+    };
+    const idx = window.__gcq_results.findIndex(r => r.part === part);
+    if (idx >= 0) window.__gcq_results[idx] = entry; else window.__gcq_results.push(entry);
+    window.__gmat_result = entry;
+    window.__gmat_user_choice = entry.selected_choice;
+};
+
+document.addEventListener('click', (event) => {
+    const btn = event.target.closest && event.target.closest('button');
+    if (!btn || (btn.textContent || '').trim() !== 'Submit') return;
+    const holder = btn.closest('[data-part]');
+    const item = btn.closest('.gc-q-item');
+    if (holder && item) record(holder.getAttribute('data-part'), item);
+}, true);
+
+// Enter submits the question that currently has a pick: the focused one, else the only pending one.
+document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    const focusedPart = document.activeElement && document.activeElement.closest && document.activeElement.closest('[data-part]');
+    const items = [...document.querySelectorAll('.gc-q-item')];
+    for (const item of items) {
+        const pending = [...item.querySelectorAll('[data-part]')]
+            .map(h => h.getAttribute('data-part'))
+            .filter(p => picks(item, p) && !window.__gcq_results.some(r => r.part === p));
+        if (focusedPart && pending.includes(focusedPart.getAttribute('data-part'))) {
+            record(focusedPart.getAttribute('data-part'), item);
+            return;
+        }
+        if (pending.length === 1) { record(pending[0], item); return; }
+    }
+}, true);
+"""
+
+_READ_GCQ_STATE_JS = """
+const item = document.querySelector('.gc-q-item');
+const parts = item ? new Set([...item.querySelectorAll('[data-part]')].map(h => h.getAttribute('data-part'))) : new Set();
+return { results: window.__gcq_results || [], expected: parts.size };
+"""
+
+
+def install_gcq_interceptor(driver: Any) -> None:
+    """Capture Submit clicks/Enter on the gcq widget and grade them against data-official."""
+    driver.execute_script(f"(function() {{ {_INSTALL_GCQ_INTERCEPTOR_JS} }})();")
+
+
+def read_gcq_state(driver: Any) -> Dict[str, Any]:
+    """Return {"results": [per-question dicts in submission order], "expected": question count on page}."""
+    return driver.execute_script(f"return (function() {{ {_READ_GCQ_STATE_JS} }})();") or {"results": [], "expected": 0}
 
 
 # ---------------------------------------------------------------------------

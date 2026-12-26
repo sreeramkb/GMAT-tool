@@ -39,15 +39,17 @@ from engine.banded_scorer_v3 import (  # noqa: E402
     new_section_state,
 )
 from engine.dom_scraper import (  # noqa: E402
-    auto_start_timer,
     dump_answer_area_diagnostics,
     inject_feedback_mask,
+    install_gcq_interceptor,
     install_submission_interceptor,
     read_dom_timer_seconds,
     read_submission_result,
     scrape_question_stats,
     set_question_context,
 )
+from engine.quotas import prompt_time_budget, scale_quotas  # noqa: E402
+from engine.session_args import parse_session_args  # noqa: E402
 from engine.hud_overlay import inject_hud, read_review_list  # noqa: E402
 from engine.exclusion import (  # noqa: E402
     UsedQuestionLedger,
@@ -284,19 +286,29 @@ def section_state_from_dict(data: dict) -> SectionState:
 # Prompts
 # ===========================================================================
 
-def prompt_resume() -> bool:
+def prompt_resume(preset: Optional[str] = None) -> bool:
+    if preset is not None:
+        return preset == "yes"
     answer = input("An in-progress session was found. Resume it? [Y/n]: ").strip().lower()
     return answer in ("", "y", "yes")
 
 
-def prompt_start_params() -> tuple[float, int]:
-    percentile_raw = input("Starting percentile (default 60): ").strip()
-    starting_percentile = float(percentile_raw) if percentile_raw else 60.0
+def prompt_start_params(
+    percentile: Optional[float] = None, count: Optional[int] = None
+) -> tuple[float, int]:
+    if percentile is None:
+        percentile_raw = input("Starting percentile (default 60): ").strip()
+        percentile = float(percentile_raw) if percentile_raw else 60.0
 
-    count_raw = input(f"Number of questions (default {TOTAL_QUESTIONS}): ").strip()
-    question_count = int(count_raw) if count_raw else TOTAL_QUESTIONS
-
-    return starting_percentile, question_count
+    while count is None:
+        count_raw = input(f"Number of questions (default {TOTAL_QUESTIONS}): ").strip()
+        if not count_raw:
+            count = TOTAL_QUESTIONS
+        elif count_raw.isdigit() and int(count_raw) >= 1:
+            count = int(count_raw)
+        else:
+            print("Please enter a whole number of at least 1.")
+    return percentile, count
 
 
 # Menu options for practicing a single Quant category or any combination of
@@ -309,16 +321,19 @@ QUANT_CATEGORY_MENU: Dict[str, str] = {
 }
 
 
-def prompt_category_selection() -> Optional[List[str]]:
+def prompt_category_selection(preset: Optional[str] = None) -> Optional[List[str]]:
     """Ask which Quant category/categories to practice. None means "use the official quota mix"."""
-    print("\nWhich Quant question types do you want to practice?")
-    print("  [1] Counting/Sets/Series/Prob/Stats")
-    print("  [2] Rates/Ratio/Percent")
-    print("  [3] Equal/Unequal/ALG")
-    print("  [4] Value/Order/Factors")
-    print("  [5] All (official quota mix - default)")
-    raw = input("Enter one or more numbers separated by commas (e.g. 1,3), or 5/blank for all: ").strip()
-    if not raw or raw == "5":
+    if preset is None:
+        print("\nWhich Quant question types do you want to practice?")
+        print("  [1] Counting/Sets/Series/Prob/Stats")
+        print("  [2] Rates/Ratio/Percent")
+        print("  [3] Equal/Unequal/ALG")
+        print("  [4] Value/Order/Factors")
+        print("  [5] All (official quota mix - default)")
+        raw = input("Enter one or more numbers separated by commas (e.g. 1,3), or 5/blank for all: ").strip()
+    else:
+        raw = preset.strip()
+    if not raw or raw == "5" or raw.lower() == "all":
         return None
 
     selected: List[str] = []
@@ -424,11 +439,12 @@ def run_question_loop(
     served_ids: set,
     elapsed_thinking_seconds: float,
     diagnostics_log: List[dict],
+    time_budget_seconds: float,
 ) -> float:
     section = scorer.section
 
     while section.question_index < section.total_questions:
-        remaining_seconds = TIME_BUDGET_SECONDS - elapsed_thinking_seconds
+        remaining_seconds = time_budget_seconds - elapsed_thinking_seconds
         if remaining_seconds <= 0:
             print("Time expired.")
             break
@@ -453,6 +469,7 @@ def run_question_loop(
             question_id=question["id"],
         )
         install_submission_interceptor(driver)
+        install_gcq_interceptor(driver)
         # GMAT Club's timer start mutates the live question session and can advance
         # to the next question before the user has selected an answer. Use the tool's
         # own timer instead of clicking the page timer.
@@ -516,6 +533,7 @@ def run_question_loop(
             "elapsed_thinking_seconds": elapsed_thinking_seconds,
             "diagnostics_log": diagnostics_log,
             "section_state": section_state_to_dict(section),
+            "time_budget_seconds": time_budget_seconds,
         })
 
         print(
@@ -651,6 +669,7 @@ def finalize_and_report(
 
 def main() -> None:
     print(f"=== GMAT Focus Quant Section (V3 Hybrid Engine) ===")
+    args = parse_session_args()
 
     resumed_state = load_active_session()
     session_id: str
@@ -658,24 +677,28 @@ def main() -> None:
     diagnostics_log: List[dict]
     elapsed_thinking_seconds: float
 
-    if resumed_state and prompt_resume():
+    if resumed_state and prompt_resume(args.resume):
         session_id = resumed_state["session_id"]
         served_ids = set(resumed_state["served_ids"])
         elapsed_thinking_seconds = resumed_state["elapsed_thinking_seconds"]
         diagnostics_log = resumed_state["diagnostics_log"]
         section = section_state_from_dict(resumed_state["section_state"])
+        time_budget_seconds = resumed_state.get("time_budget_seconds", TIME_BUDGET_SECONDS)
     else:
         clear_active_session()
         session_id = str(uuid.uuid4())
         served_ids = set()
         elapsed_thinking_seconds = 0.0
         diagnostics_log = []
-        starting_percentile, question_count = prompt_start_params()
-        selected_categories = prompt_category_selection()
+        starting_percentile, question_count = prompt_start_params(args.percentile, args.count)
+        selected_categories = prompt_category_selection(args.categories)
         category_quotas = (
-            CATEGORY_QUOTAS if selected_categories is None
-            else build_custom_category_quotas(selected_categories, question_count)
+            build_custom_category_quotas(selected_categories, question_count)
+            if selected_categories is not None
+            else CATEGORY_QUOTAS if question_count == TOTAL_QUESTIONS
+            else scale_quotas(CATEGORY_QUOTAS, question_count)
         )
+        time_budget_seconds = prompt_time_budget(question_count, TOTAL_QUESTIONS, TIME_BUDGET_SECONDS, args.minutes)
         section = new_section_state(
             section_name=SECTION_NAME,
             category_quotas=category_quotas,
@@ -696,7 +719,7 @@ def main() -> None:
 
             elapsed_thinking_seconds = run_question_loop(
                 driver, scorer, bank, ledger, session_id, served_ids,
-                elapsed_thinking_seconds, diagnostics_log,
+                elapsed_thinking_seconds, diagnostics_log, time_budget_seconds,
             )
             run_review_phase(driver, diagnostics_log)
             final_result = finalize_and_report(scorer, session_id, diagnostics_log, elapsed_thinking_seconds)

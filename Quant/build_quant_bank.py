@@ -65,7 +65,7 @@ CATEGORY_RULES: list[tuple[re.Pattern, str, str]] = [
      "Counting/Sets/Series/Prob/Stats", "Basic Statistics"),
     (re.compile(r"distance|speed|\brate\b|\bwork\b|mixture", re.IGNORECASE),
      "Rates/Ratio/Percent", "Rates & Work"),
-    (re.compile(r"\bratio\b|proportion|fraction", re.IGNORECASE),
+    (re.compile(r"\bratios?\b|proportion|fraction", re.IGNORECASE),
      "Rates/Ratio/Percent", "Ratios & Proportions"),
     (re.compile(r"percent|interest|profit|discount", re.IGNORECASE),
      "Rates/Ratio/Percent", "Percentages"),
@@ -73,11 +73,11 @@ CATEGORY_RULES: list[tuple[re.Pattern, str, str]] = [
      "Equal/Unequal/ALG", "Inequalities"),
     (re.compile(r"equation|linear|quadratic", re.IGNORECASE),
      "Equal/Unequal/ALG", "Equalities"),
-    (re.compile(r"algebra|absolute\s*value|coordinate\s*geometry", re.IGNORECASE),
+    (re.compile(r"algebra|absolute\s*value|coordinate|function", re.IGNORECASE),
      "Equal/Unequal/ALG", "Algebraic Manipulation"),
     (re.compile(r"factor|multiple|\blcm\b|\bgcd\b|prime", re.IGNORECASE),
      "Value/Order/Factors", "Factors & Multiples"),
-    (re.compile(r"number\s*propert|remainder|exponent|\broot\b", re.IGNORECASE),
+    (re.compile(r"number\s*propert|remainder|exponent|\broots?\b", re.IGNORECASE),
      "Value/Order/Factors", "Value & Number Properties"),
 ]
 
@@ -87,6 +87,14 @@ DEFAULT_SUBTOPIC = "Value & Number Properties"
 # Column name hints for auto-detection
 URL_COLUMN_HINTS = ("topic-link", "href", "url", "link")
 TAG_COLUMN_HINTS = ("tags", "tag")
+
+# GMAT_CSV layout: subtype in "tsub 2" (primary) / "tsub 3" (secondary), difficulty in "d".
+SUBTOPIC_COLUMNS = ("tsub 2", "tsub 3")
+DIFFICULTY_COLUMN = "d"
+TITLE_COLUMN = "ttl"
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_INPUT = BASE_DIR.parent / "GMAT_CSV" / "Quant.csv"
 
 # Rows that look like directory/overview pages rather than actual questions
 NON_QUESTION_URL_PATTERNS = re.compile(
@@ -106,14 +114,14 @@ def detect_column(fieldnames: list[str], hints: tuple[str, ...]) -> Optional[str
     return None
 
 
-def detect_columns(fieldnames: list[str]) -> tuple[str, str]:
+def detect_columns(fieldnames: list[str]) -> tuple[str, Optional[str]]:
     url_col = detect_column(fieldnames, URL_COLUMN_HINTS)
     tag_col = detect_column(fieldnames, TAG_COLUMN_HINTS)
     if url_col is None:
         raise ValueError(
             f"Could not auto-detect a URL column among headers: {fieldnames}"
         )
-    if tag_col is None:
+    if tag_col is None and SUBTOPIC_COLUMNS[0] not in fieldnames:
         raise ValueError(
             f"Could not auto-detect a tags column among headers: {fieldnames}"
         )
@@ -139,10 +147,15 @@ def parse_difficulty(tag_text: str | dict[str, str]) -> Optional[int]:
     return None
 
 
-def classify_category(tag_text: str | dict[str, str]) -> tuple[str, str]:
+def classify_category(tag_text: str | dict[str, str], fallback_text: str = "") -> tuple[str, str]:
     for text in _cell_texts(tag_text):
         for pattern, category, subtopic in CATEGORY_RULES:
             if pattern.search(text):
+                return category, subtopic
+    # Generic tags like "Word Problems"/"Arithmetic" say nothing; try the question text before defaulting.
+    if fallback_text:
+        for pattern, category, subtopic in CATEGORY_RULES:
+            if pattern.search(fallback_text):
                 return category, subtopic
     return DEFAULT_CATEGORY, DEFAULT_SUBTOPIC
 
@@ -182,10 +195,11 @@ def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
             sys.exit(1)
         url_col, tag_col = detect_columns(list(reader.fieldnames))
         print(f"Detected URL column: '{url_col}'")
-        print(f"Detected tags column: '{tag_col}'")
+        print(f"Detected tags column: '{tag_col or SUBTOPIC_COLUMNS}'")
 
         rows = list(reader)
 
+    subtopic_cols = [c for c in SUBTOPIC_COLUMNS if c in rows[0]] if rows and tag_col is None else []
     seen_urls: set[str] = set()
     questions: list[dict] = []
     clean_rows: list[dict] = []
@@ -196,7 +210,9 @@ def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
 
     for row in rows:
         raw_url = (row.get(url_col) or "").strip()
-        tag_text = row
+        # New export: tags live in tsub 2/3 and difficulty in "d"; old export: scan the whole row.
+        tag_text = [row.get(c) or "" for c in subtopic_cols] if subtopic_cols else row
+        question_text = row.get(TITLE_COLUMN) or "" if subtopic_cols else ""
 
         if not is_question_row(raw_url):
             skipped_non_question += 1
@@ -207,12 +223,14 @@ def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
             skipped_duplicate += 1
             continue
 
-        band_index = parse_difficulty(tag_text)
+        band_index = parse_difficulty(row.get(DIFFICULTY_COLUMN) or "") if subtopic_cols else None
+        if band_index is None:
+            band_index = parse_difficulty(row)
         if band_index is None:
             skipped_no_difficulty += 1
             continue
 
-        category, subtopic = classify_category(tag_text)
+        category, subtopic = classify_category(tag_text, question_text)
         band_data = BAND_INFO[band_index]
         qid = make_id(url)
 
@@ -283,9 +301,9 @@ def print_stats(questions: list[dict]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build the GMAT Quant question bank from a GMAT Club CSV export.")
-    parser.add_argument("--input", default="gmatclub.csv", help="Path to the raw scraped CSV (default: gmatclub.csv)")
-    parser.add_argument("--out-json", default="questions_quant_v1.json", help="Output JSON bank path")
-    parser.add_argument("--out-csv", default="gmatclub_clean_quant.csv", help="Output cleaned CSV path")
+    parser.add_argument("--input", default=str(DEFAULT_INPUT), help="Path to the raw scraped CSV (default: GMAT_CSV/Quant.csv)")
+    parser.add_argument("--out-json", default=str(BASE_DIR / "questions_quant_v1.json"), help="Output JSON bank path")
+    parser.add_argument("--out-csv", default=str(BASE_DIR / "gmatclub_clean_quant.csv"), help="Output cleaned CSV path")
     return parser.parse_args()
 
 
