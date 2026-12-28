@@ -584,6 +584,7 @@ def run_question_loop(
             scorer.record_response(question, was_correct)
             diagnostics_log.append({
                 "question_id": question["id"],
+                "title": question.get("title", ""),
                 "url": question["url"],
                 "category": question["category"],
                 "subtopic": question.get("subtopic"),

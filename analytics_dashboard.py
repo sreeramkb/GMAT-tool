@@ -59,6 +59,7 @@ def normalize_session(raw: dict, section: str, file_path: Path) -> Optional[Dict
         {
             "index": i + 1,
             "category": entry.get("category", "Unknown"),
+            "title": entry.get("title") or "",
             "band": entry.get("difficulty_index"),
             "correct": bool(entry.get("was_correct")),
             "elapsed_seconds": entry.get("elapsed_seconds"),
@@ -276,7 +277,7 @@ let currentSort = { key: 'index', asc: true };
 
 function renderTable(session) {
     const cols = [
-        ['index', 'Q#'], ['category', 'Category'], ['band', 'Band'],
+        ['index', 'Q#'], ['title', 'Title'], ['category', 'Category'], ['band', 'Band'],
         ['correct', 'Correct'], ['elapsed_seconds', 'Time (s)'],
         ['theta_after', 'Theta'], ['overall_percentile_after', 'Percentile'],
     ];
@@ -293,6 +294,7 @@ function renderTable(session) {
             ${rows.map(q => `
               <tr class="${q.correct ? 'correct' : 'incorrect'}">
                 <td>${q.index}</td>
+                <td>${q.title ?? ''}</td>
                 <td>${q.category}</td>
                 <td>${q.band ?? ''}</td>
                 <td class="correct-cell">${q.correct ? 'Yes' : 'No'}</td>

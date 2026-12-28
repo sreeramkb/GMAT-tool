@@ -517,6 +517,7 @@ def run_question_loop(
 
         diagnostics_log.append({
             "question_id": question["id"],
+            "title": question.get("title", ""),
             "url": question["url"],
             "category": question["category"],
             "difficulty_index": question["difficulty_index"],

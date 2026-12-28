@@ -38,6 +38,11 @@ from typing import Optional
 BASE_DIR = Path(__file__).resolve().parent
 CSV_DIR = BASE_DIR.parent / "GMAT_CSV"
 
+sys.path.insert(0, str(BASE_DIR.parent))
+from engine.titles import short_title  # noqa: E402
+
+TITLE_COLUMN_HINTS = ("ttl", "topictitle")
+
 # ---------------------------------------------------------------------------
 # Constants (architecture §5 — IRT Parameters & Band Mapping)
 # ---------------------------------------------------------------------------
@@ -165,6 +170,7 @@ def process_category_file(
         url_col = detect_column(fieldnames, URL_COLUMN_HINTS)
         difficulty_col = detect_column(fieldnames, DIFFICULTY_COLUMN_HINTS)
         subtopic_col = detect_column(fieldnames, SUBTOPIC_COLUMN_HINTS)
+        title_col = detect_column(fieldnames, TITLE_COLUMN_HINTS)
 
         if url_col is None or difficulty_col is None:
             print(
@@ -207,6 +213,7 @@ def process_category_file(
             question = {
                 "id": qid,
                 "url": url,
+                "title": short_title(row.get(title_col) or "") if title_col else "",
                 "difficulty_band": band_data["label"],
                 "difficulty_index": band_index,
                 "difficulty_anchor": band_data["anchor"],

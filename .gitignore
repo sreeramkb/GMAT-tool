@@ -16,3 +16,7 @@ questions_*_v1.json
 
 # Per-session reports
 *_reports/
+
+# Practice mode local state
+Practice/used_practice.json
+Practice/active_practice_session.json

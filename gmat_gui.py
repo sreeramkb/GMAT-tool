@@ -22,9 +22,19 @@ from tkinter import messagebox, ttk
 from typing import Dict, List, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT_DIR))
+
+from engine.practice_config import BAND_CHOICES, PRACTICE_SECTIONS  # noqa: E402
+
 MASTER_CSV_PATH = ROOT_DIR / "score_report_master_v2.csv"
 ANALYTICS_SCRIPT_PATH = ROOT_DIR / "analytics_dashboard.py"
 REQUIREMENTS_PATH = ROOT_DIR / "requirements.txt"
+
+PRACTICE_DIR = ROOT_DIR / "Practice"
+PRACTICE_RUNNER = PRACTICE_DIR / "run_practice.py"
+PRACTICE_BUILDER = PRACTICE_DIR / "build_practice_bank.py"
+PRACTICE_BANK = PRACTICE_DIR / "questions_practice_v1.json"
+PRACTICE_SESSION = PRACTICE_DIR / "active_practice_session.json"
 
 # import name -> pip name; the test runs under this same interpreter.
 REQUIRED_MODULES = {
@@ -39,7 +49,7 @@ def missing_packages() -> List[str]:
     importlib.invalidate_caches()
     return [pip for module, pip in REQUIRED_MODULES.items() if importlib.util.find_spec(module) is None]
 
-# Menu numbers must match each runner's category menu (the GUI passes them as --categories).
+# Official-test runners; category menu numbers come from engine/practice_config (the runners use the same ones).
 SECTIONS: Dict[str, dict] = {
     "Quant": {
         "label": "Quantitative Reasoning",
@@ -48,12 +58,6 @@ SECTIONS: Dict[str, dict] = {
         "bank": ROOT_DIR / "Quant" / "questions_quant_v1.json",
         "total": 21,
         "minutes": 45,
-        "categories": [
-            ("1", "Counting / Sets / Series / Prob / Stats"),
-            ("2", "Rates / Ratio / Percent"),
-            ("3", "Equal / Unequal / Algebra"),
-            ("4", "Value / Order / Factors"),
-        ],
     },
     "Verbal": {
         "label": "Verbal Reasoning",
@@ -62,10 +66,6 @@ SECTIONS: Dict[str, dict] = {
         "bank": ROOT_DIR / "Verbal" / "questions_verbal_v1.json",
         "total": 23,
         "minutes": 45,
-        "categories": [
-            ("1", "Critical Reasoning"),
-            ("2", "Reading Comprehension"),
-        ],
     },
     "DI": {
         "label": "Data Insights",
@@ -74,12 +74,6 @@ SECTIONS: Dict[str, dict] = {
         "bank": ROOT_DIR / "DI_Adaptive" / "questions_di_v1.json",
         "total": 20,
         "minutes": 45,
-        "categories": [
-            ("1", "Data Sufficiency"),
-            ("2", "Graphs and Tables"),
-            ("3", "Multi-Source Reasoning"),
-            ("4", "Two-Part Analysis"),
-        ],
     },
 }
 
@@ -102,16 +96,19 @@ class App(tk.Tk):
         self.missing: List[str] = []
 
         self.section_var = tk.StringVar(value="Quant")
+        self.mode_var = tk.StringVar(value="official")
         self.percentile_var = tk.StringVar(value="60")
         self.count_var = tk.StringVar()
         self.minutes_var = tk.StringVar()
         self.resume_var = tk.StringVar(value="yes")
         self.category_vars: List[Tuple[str, tk.BooleanVar]] = []
+        self.band_vars: List[Tuple[int, tk.BooleanVar]] = []
 
         self._build_ui()
         self.count_var.trace_add("write", self._on_count_change)
         self.minutes_var.trace_add("write", self._on_minutes_change)
         self._on_section_change()
+        self._on_mode_change()
         self._append(f"Python: {sys.executable}\n", "meta")
         self._refresh_deps()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -127,6 +124,13 @@ class App(tk.Tk):
         self.deps_label.pack(side="left", padx=10, pady=6)
         self.install_btn = ttk.Button(self.deps_box, text="Install requirements", command=self._on_install)
         self.install_btn.pack(side="right", padx=10, pady=6)
+
+        self.mode_box = ttk.LabelFrame(self, text="Mode")
+        self.mode_box.pack(fill="x", **pad)
+        ttk.Radiobutton(self.mode_box, text="Official test (adaptive, scored)", value="official",
+                        variable=self.mode_var, command=self._on_mode_change).pack(side="left", padx=12, pady=6)
+        ttk.Radiobutton(self.mode_box, text="Practice (pick types, difficulty, time; no score)", value="practice",
+                        variable=self.mode_var, command=self._on_mode_change).pack(side="left", padx=12, pady=6)
 
         self.section_box = section_box = ttk.LabelFrame(self, text="Section")
         section_box.pack(fill="x", **pad)
@@ -151,7 +155,8 @@ class App(tk.Tk):
         grid = ttk.Frame(self.settings_box)
         grid.pack(fill="x", padx=10, pady=8)
 
-        ttk.Label(grid, text="Starting percentile").grid(row=0, column=0, sticky="w", pady=3)
+        self.percentile_label = ttk.Label(grid, text="Starting percentile")
+        self.percentile_label.grid(row=0, column=0, sticky="w", pady=3)
         self.percentile_spin = ttk.Spinbox(grid, from_=1, to=99, width=8, textvariable=self.percentile_var)
         self.percentile_spin.grid(row=0, column=1, sticky="w", padx=8)
 
@@ -170,8 +175,20 @@ class App(tk.Tk):
         ttk.Label(grid, text="Question types").grid(row=3, column=0, sticky="nw", pady=(8, 0))
         self.categories_frame = ttk.Frame(grid)
         self.categories_frame.grid(row=3, column=1, columnspan=3, sticky="w", padx=8, pady=(8, 0))
-        ttk.Label(grid, text="Leave all ticked for the official mix.", foreground="#555555").grid(
-            row=4, column=1, columnspan=3, sticky="w", padx=8)
+        self.categories_hint = ttk.Label(grid, foreground="#555555")
+        self.categories_hint.grid(row=4, column=1, columnspan=3, sticky="w", padx=8)
+
+        self.bands_label = ttk.Label(grid, text="Difficulty")
+        self.bands_label.grid(row=5, column=0, sticky="nw", pady=(8, 0))
+        self.bands_frame = ttk.Frame(grid)
+        self.bands_frame.grid(row=5, column=1, columnspan=3, sticky="w", padx=8, pady=(8, 0))
+        for number, label in BAND_CHOICES:
+            var = tk.BooleanVar(value=True)
+            ttk.Checkbutton(self.bands_frame, text=label, variable=var).pack(side="left", padx=(0, 10))
+            self.band_vars.append((number, var))
+        self.bands_hint = ttk.Label(grid, text="GMAT Club difficulty bands; leave all ticked for any difficulty.",
+                                    foreground="#555555")
+        self.bands_hint.grid(row=6, column=1, columnspan=3, sticky="w", padx=8)
 
         actions = ttk.Frame(self)
         actions.pack(fill="x", **pad)
@@ -215,14 +232,38 @@ class App(tk.Tk):
     def _cfg(self) -> dict:
         return SECTIONS[self.section_var.get()]
 
+    def _practice(self) -> bool:
+        return self.mode_var.get() == "practice"
+
+    def _on_mode_change(self) -> None:
+        practice = self._practice()
+        if practice:
+            self.percentile_label.grid_remove()
+            self.percentile_spin.grid_remove()
+            for widget in (self.bands_label, self.bands_frame, self.bands_hint):
+                widget.grid()
+            self.settings_box.configure(text="Practice settings")
+            self.start_btn.configure(text="Start practice")
+            self.categories_hint.configure(text="Leave all ticked for every type.")
+        else:
+            self.percentile_label.grid()
+            self.percentile_spin.grid()
+            for widget in (self.bands_label, self.bands_frame, self.bands_hint):
+                widget.grid_remove()
+            self.settings_box.configure(text="Test settings")
+            self.start_btn.configure(text="Start test")
+            self.categories_hint.configure(text="Leave all ticked for the official mix.")
+        self._refresh_bank_info()
+        self._refresh_resume_info()
+
     def _on_section_change(self) -> None:
         cfg = self._cfg()
         for child in self.categories_frame.winfo_children():
             child.destroy()
         self.category_vars = []
-        for number, name in cfg["categories"]:
+        for number, _name, label in PRACTICE_SECTIONS[self.section_var.get()]["categories"]:
             var = tk.BooleanVar(value=True)
-            ttk.Checkbutton(self.categories_frame, text=name, variable=var).pack(anchor="w")
+            ttk.Checkbutton(self.categories_frame, text=label, variable=var).pack(anchor="w")
             self.category_vars.append((number, var))
 
         self.minutes_manual = False
@@ -253,14 +294,21 @@ class App(tk.Tk):
             self._set_minutes(max(1, round(cfg["minutes"] * count / cfg["total"])))
 
     def _session_file(self) -> Path:
+        if self._practice():
+            return PRACTICE_SESSION
         return self._cfg()["runner"].parent / "active_session.json"
 
     def _refresh_resume_info(self) -> None:
         info = None
         try:
             data = json.loads(self._session_file().read_text(encoding="utf-8"))
-            state = data["section_state"]
-            info = f"{state['question_index']} of {state['total_questions']} questions answered."
+            if self._practice():
+                settings = data["settings"]
+                label = PRACTICE_SECTIONS[settings["section"]]["label"]
+                info = f"{label}: {len(data['diagnostics_log'])} of {settings['total']} questions answered."
+            else:
+                state = data["section_state"]
+                info = f"{state['question_index']} of {state['total_questions']} questions answered."
         except (OSError, ValueError, KeyError):
             pass
         if info:
@@ -281,10 +329,19 @@ class App(tk.Tk):
         state = "disabled" if self._resuming() else "normal"
         for widget in (self.percentile_spin, self.count_spin, self.minutes_spin):
             widget.configure(state=state)
-        for child in self.categories_frame.winfo_children():
+        for child in self.categories_frame.winfo_children() + self.bands_frame.winfo_children():
             child.configure(state=state)
 
     def _refresh_bank_info(self) -> None:
+        if self._practice():
+            try:
+                bank = json.loads(PRACTICE_BANK.read_text(encoding="utf-8"))
+                count = sum(1 for q in bank if q.get("section") == self.section_var.get())
+                self.bank_label.configure(text=f"Practice bank: {count} questions in this section")
+            except (OSError, ValueError):
+                self.bank_label.configure(
+                    text="Practice bank missing - add CSVs to GMAT_CSV/practice, then 'Build question banks'")
+            return
         bank = self._cfg()["bank"]
         try:
             count = len(json.loads(bank.read_text(encoding="utf-8")))
@@ -301,7 +358,7 @@ class App(tk.Tk):
             self.deps_label.configure(
                 text=f"This Python is missing: {', '.join(missing)}. Press 'Install requirements' "
                      f"(needs internet / access to your pip index).")
-            self.deps_box.pack(fill="x", padx=10, pady=6, before=self.section_box)
+            self.deps_box.pack(fill="x", padx=10, pady=6, before=self.mode_box)
         else:
             self.deps_box.pack_forget()
 
@@ -314,6 +371,9 @@ class App(tk.Tk):
         self._refresh_deps()
         if self.missing:
             messagebox.showerror("Setup needed", f"Install the missing packages first: {', '.join(self.missing)}")
+            return
+        if self._practice():
+            self._start_practice()
             return
         if not cfg["bank"].exists():
             messagebox.showerror("Question bank missing", "Click 'Build question banks' first.")
@@ -345,9 +405,42 @@ class App(tk.Tk):
         self.jobs = []
         self._launch(f"{cfg['label']} test", argv, cfg["runner"].parent)
 
+    def _start_practice(self) -> None:
+        if not PRACTICE_BANK.exists():
+            messagebox.showerror(
+                "Practice bank missing",
+                "Put your CSVs in GMAT_CSV/practice, then click 'Build question banks'.")
+            return
+
+        argv = [str(PRACTICE_RUNNER)]
+        if self._resuming():
+            argv += ["--resume", "yes"]
+        else:
+            try:
+                count = int(self.count_var.get())
+                minutes = float(self.minutes_var.get())
+                if count < 1 or minutes <= 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Invalid settings", "Questions must be at least 1 and time above 0.")
+                return
+            chosen = [number for number, var in self.category_vars if var.get()]
+            bands = [str(number) for number, var in self.band_vars if var.get()]
+            if not chosen or not bands:
+                messagebox.showerror("Invalid settings", "Tick at least one question type and one difficulty.")
+                return
+            categories = "all" if len(chosen) == len(self.category_vars) else ",".join(chosen)
+            band_arg = "all" if len(bands) == len(self.band_vars) else ",".join(bands)
+            argv += ["--resume", "no", "--section", self.section_var.get(), "--categories", categories,
+                     "--bands", band_arg, "--count", str(count), "--minutes", str(minutes)]
+
+        self.jobs = []
+        self._launch("Practice", argv, PRACTICE_DIR)
+
     def _on_build_banks(self) -> None:
         self.jobs = [(f"Build {name} bank", [str(cfg["builder"])], cfg["builder"].parent)
                      for name, cfg in SECTIONS.items()]
+        self.jobs.append(("Build Practice bank", [str(PRACTICE_BUILDER)], PRACTICE_DIR))
         self._run_next_job()
 
     def _on_dashboard(self) -> None:

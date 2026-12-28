@@ -96,6 +96,9 @@ TITLE_COLUMN = "ttl"
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_INPUT = BASE_DIR.parent / "GMAT_CSV" / "Quant.csv"
 
+sys.path.insert(0, str(BASE_DIR.parent))
+from engine.titles import short_title  # noqa: E402
+
 # Rows that look like directory/overview pages rather than actual questions
 NON_QUESTION_URL_PATTERNS = re.compile(
     r"/forum-\d+\.html$|/(gmat-club|welcome|announcements?)-", re.IGNORECASE
@@ -183,7 +186,8 @@ def is_question_row(url: str) -> bool:
 # Main build routine
 # ---------------------------------------------------------------------------
 
-def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
+def parse_questions(input_csv: Path) -> tuple[list[dict], list[dict], dict[str, int], int]:
+    """Parse a Quant CSV into (questions, clean_rows, skip counters, parsed row count)."""
     if not input_csv.exists():
         print(f"Error: input file not found: {input_csv}", file=sys.stderr)
         sys.exit(1)
@@ -237,6 +241,7 @@ def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
         question = {
             "id": qid,
             "url": url,
+            "title": short_title(row.get(TITLE_COLUMN) or row.get("topicTitle") or ""),
             "difficulty_band": band_data["label"],
             "difficulty_index": band_index,
             "difficulty_anchor": band_data["anchor"],
@@ -258,6 +263,17 @@ def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
             "subtopic": subtopic,
         })
 
+    counters = {
+        "non_question": skipped_non_question,
+        "no_difficulty": skipped_no_difficulty,
+        "duplicate": skipped_duplicate,
+    }
+    return questions, clean_rows, counters, len(rows)
+
+
+def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
+    questions, clean_rows, counters, parsed_rows = parse_questions(input_csv)
+
     out_json.write_text(json.dumps(questions, indent=2), encoding="utf-8")
 
     with out_csv.open("w", newline="", encoding="utf-8") as f:
@@ -270,11 +286,11 @@ def build_bank(input_csv: Path, out_json: Path, out_csv: Path) -> None:
         writer.writerows(clean_rows)
 
     print_stats(questions)
-    print(f"\nParsed rows: {len(rows)}")
+    print(f"\nParsed rows: {parsed_rows}")
     print(f"  Kept:                {len(questions)}")
-    print(f"  Skipped (non-question row): {skipped_non_question}")
-    print(f"  Skipped (no difficulty tag): {skipped_no_difficulty}")
-    print(f"  Skipped (duplicate URL):     {skipped_duplicate}")
+    print(f"  Skipped (non-question row): {counters['non_question']}")
+    print(f"  Skipped (no difficulty tag): {counters['no_difficulty']}")
+    print(f"  Skipped (duplicate URL):     {counters['duplicate']}")
     print(f"\nWrote {len(questions)} questions to {out_json}")
     print(f"Wrote cleaned CSV to {out_csv}")
 
