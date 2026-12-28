@@ -103,6 +103,9 @@ class App(tk.Tk):
         self.resume_var = tk.StringVar(value="yes")
         self.category_vars: List[Tuple[str, tk.BooleanVar]] = []
         self.band_vars: List[Tuple[int, tk.BooleanVar]] = []
+        self.mix_var = tk.BooleanVar(value=False)
+        self.mix_vars: Dict[Tuple[str, int], tk.StringVar] = {}
+        self.mix_spins: List[ttk.Spinbox] = []
 
         self._build_ui()
         self.count_var.trace_add("write", self._on_count_change)
@@ -190,6 +193,15 @@ class App(tk.Tk):
                                     foreground="#555555")
         self.bands_hint.grid(row=6, column=1, columnspan=3, sticky="w", padx=8)
 
+        self.mix_check = ttk.Checkbutton(
+            grid, text="Set the number of questions per category and difficulty",
+            variable=self.mix_var, command=self._on_mix_toggle)
+        self.mix_check.grid(row=7, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        self.mix_frame = ttk.Frame(grid)
+        self.mix_frame.grid(row=8, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        self.mix_hint = ttk.Label(grid, foreground="#555555", wraplength=780, justify="left")
+        self.mix_hint.grid(row=9, column=0, columnspan=4, sticky="w")
+
         actions = ttk.Frame(self)
         actions.pack(fill="x", **pad)
         self.start_btn = ttk.Button(actions, text="Start test", command=self._on_start)
@@ -232,6 +244,58 @@ class App(tk.Tk):
     def _cfg(self) -> dict:
         return SECTIONS[self.section_var.get()]
 
+    def _build_mix_grid(self) -> None:
+        """Rows = this section's categories, columns = difficulty bands, cells = how many questions."""
+        for child in self.mix_frame.winfo_children():
+            child.destroy()
+        self.mix_vars = {}
+        self.mix_spins = []
+        categories = PRACTICE_SECTIONS[self.section_var.get()]["categories"]
+        ttk.Label(self.mix_frame, text="").grid(row=0, column=0)
+        for col, (_number, label) in enumerate(BAND_CHOICES, start=1):
+            ttk.Label(self.mix_frame, text=label, foreground="#555555").grid(row=0, column=col, padx=4)
+        for row, (cat_number, _name, label) in enumerate(categories, start=1):
+            ttk.Label(self.mix_frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10), pady=2)
+            for col, (band, _label) in enumerate(BAND_CHOICES, start=1):
+                var = tk.StringVar(value="0")
+                var.trace_add("write", self._on_mix_change)
+                spin = ttk.Spinbox(self.mix_frame, from_=0, to=99, width=4, textvariable=var)
+                spin.grid(row=row, column=col, padx=4, pady=2)
+                self.mix_vars[(cat_number, band)] = var
+                self.mix_spins.append(spin)
+        has_sets = self.section_var.get() in ("Verbal", "DI")
+        self.mix_hint.configure(
+            text="Each cell is how many questions to draw. For Reading Comprehension and MSR it counts "
+                 "passages / sets (each holds several questions)." if has_sets else
+                 "Each cell is how many questions to draw.")
+
+    def _refresh_mix_frame(self) -> None:
+        if self._practice() and self.mix_var.get():
+            self.mix_frame.grid()
+        else:
+            self.mix_frame.grid_remove()
+
+    def _mix_total(self) -> int:
+        total = 0
+        for var in self.mix_vars.values():
+            try:
+                total += max(0, int(var.get()))
+            except ValueError:
+                pass
+        return total
+
+    def _mixing(self) -> bool:
+        return self._practice() and self.mix_var.get()
+
+    def _on_mix_toggle(self) -> None:
+        self._refresh_mix_frame()
+        self._on_mix_change()
+        self._update_settings_state()
+
+    def _on_mix_change(self, *_args) -> None:
+        if self._mixing():
+            self.count_var.set(str(self._mix_total()))
+
     def _practice(self) -> bool:
         return self.mode_var.get() == "practice"
 
@@ -245,6 +309,8 @@ class App(tk.Tk):
             self.settings_box.configure(text="Practice settings")
             self.start_btn.configure(text="Start practice")
             self.categories_hint.configure(text="Leave all ticked for every type.")
+            self.mix_check.grid()
+            self.mix_hint.grid()
         else:
             self.percentile_label.grid()
             self.percentile_spin.grid()
@@ -253,6 +319,9 @@ class App(tk.Tk):
             self.settings_box.configure(text="Test settings")
             self.start_btn.configure(text="Start test")
             self.categories_hint.configure(text="Leave all ticked for the official mix.")
+            self.mix_check.grid_remove()
+            self.mix_hint.grid_remove()
+        self._refresh_mix_frame()
         self._refresh_bank_info()
         self._refresh_resume_info()
 
@@ -270,6 +339,7 @@ class App(tk.Tk):
         self.count_var.set(str(cfg["total"]))
         self._set_minutes(cfg["minutes"])
         self.count_hint.configure(text=f"official: {cfg['total']} questions, {cfg['minutes']} min")
+        self._build_mix_grid()
         self._refresh_bank_info()
         self._refresh_resume_info()
 
@@ -327,10 +397,12 @@ class App(tk.Tk):
 
     def _update_settings_state(self) -> None:
         state = "disabled" if self._resuming() else "normal"
-        for widget in (self.percentile_spin, self.count_spin, self.minutes_spin):
+        for widget in (self.percentile_spin, self.minutes_spin, self.mix_check, *self.mix_spins):
             widget.configure(state=state)
+        locked = "disabled" if self._resuming() or self._mixing() else "normal"
+        self.count_spin.configure(state=locked)
         for child in self.categories_frame.winfo_children() + self.bands_frame.winfo_children():
-            child.configure(state=state)
+            child.configure(state=locked)
 
     def _refresh_bank_info(self) -> None:
         if self._practice():
@@ -426,6 +498,27 @@ class App(tk.Tk):
                 return
             chosen = [number for number, var in self.category_vars if var.get()]
             bands = [str(number) for number, var in self.band_vars if var.get()]
+            if self._mixing():
+                blocks = []
+                for cat_number, _name, _label in PRACTICE_SECTIONS[self.section_var.get()]["categories"]:
+                    pairs = []
+                    for band, _band_label in BAND_CHOICES:
+                        try:
+                            n = int(self.mix_vars[(cat_number, band)].get())
+                        except ValueError:
+                            n = 0
+                        if n > 0:
+                            pairs.append(f"{band}={n}")
+                    if pairs:
+                        blocks.append(f"{cat_number}:{','.join(pairs)}")
+                if not blocks:
+                    messagebox.showerror("Invalid settings", "Enter at least one question in the grid.")
+                    return
+                argv += ["--resume", "no", "--section", self.section_var.get(), "--mix", ";".join(blocks),
+                         "--count", str(self._mix_total()), "--minutes", str(minutes)]
+                self.jobs = []
+                self._launch("Practice", argv, PRACTICE_DIR)
+                return
             if not chosen or not bands:
                 messagebox.showerror("Invalid settings", "Tick at least one question type and one difficulty.")
                 return

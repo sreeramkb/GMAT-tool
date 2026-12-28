@@ -11,6 +11,9 @@ misses are logged on the "Practice" sheet of wrong_questions_master.xlsx.
 
 Every RC / MSR sub-question counts as its own question; a passage or set is always
 completed, so the session can end slightly past the chosen count.
+
+Alternatively --mix draws an exact number of questions for each category and
+difficulty band; there the count is in pages (a passage or MSR set is one).
 """
 
 from __future__ import annotations
@@ -77,6 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--categories", help='"all" or comma-separated menu numbers of the section')
     parser.add_argument("--bands", help='"all" or comma-separated difficulty numbers 1-7')
     parser.add_argument("--count", type=int)
+    parser.add_argument("--mix", help='exact counts, e.g. "1:4=2,5=3;2:3=1" = category 1: band 4 x2, band 5 x3; category 2: band 3 x1')
     parser.add_argument("--minutes", type=float)
     parser.add_argument("--resume", choices=("yes", "no"))
     args, _ = parser.parse_known_args()
@@ -133,8 +137,36 @@ def resolve_count(default: int, preset: Optional[int]) -> int:
         print("Please enter a whole number of at least 1.")
 
 
-# ===========================================================================
-# Session persistence
+def parse_mix(section: str, raw: Optional[str]) -> List[Tuple[str, int, int]]:
+    """--mix "1:4=2,5=3;2:3=1" -> [(category name, band, count)]: category menu number, then band=count pairs."""
+    if not raw:
+        return []
+    names = {number: name for number, name, _label in PRACTICE_SECTIONS[section]["categories"]}
+    mix: List[Tuple[str, int, int]] = []
+    for block in raw.split(";"):
+        number, _, pairs = block.partition(":")
+        name = names.get(number.strip())
+        if not name:
+            continue
+        for pair in pairs.split(","):
+            band, _, count = pair.partition("=")
+            if band.strip().isdigit() and count.strip().isdigit() and 1 <= int(band) <= 7 and int(count) > 0:
+                mix.append((name, int(band), int(count)))
+    return mix
+
+
+def build_plan(pool: List[dict], mix: List[list], excluded_ids: set) -> List[dict]:
+    """Draw the exact number of unseen questions for every (category, band) cell, in shuffled order."""
+    available = filter_available_questions(pool, excluded_ids)
+    plan: List[dict] = []
+    for category, band, count in mix:
+        candidates = [q for q in available if q["category"] == category and q["difficulty_index"] == band]
+        picked = random.sample(candidates, min(count, len(candidates)))
+        if len(picked) < count:
+            print(f"Only {len(picked)} unseen {category} question(s) at {BAND_LABELS[band]} (wanted {count}).")
+        plan.extend(picked)
+    random.shuffle(plan)
+    return plan
 # ===========================================================================
 
 def load_active_session() -> Optional[dict]:
@@ -233,25 +265,29 @@ def wait_for_next(driver) -> None:
 
 def run_questions(driver, settings: dict, pool: List[dict], ledger: UsedQuestionLedger,
                   session_id: str, served_ids: set, diagnostics_log: List[dict],
-                  elapsed_seconds: float) -> float:
+                  elapsed_seconds: float, plan: Optional[List[dict]]) -> float:
+    """plan is the pre-drawn question list of an exact mix; None means random picks up to settings['total']."""
     total = settings["total"]
     budget = settings["time_budget_seconds"]
+    use_plan = plan is not None
 
-    while len(diagnostics_log) < total:
+    while bool(plan) if use_plan else len(diagnostics_log) < total:
         remaining = budget - elapsed_seconds
         if remaining <= 0:
             print("Time expired.")
             break
 
-        question = pick_question(pool, build_exclusion_set(ledger, served_ids))
+        question = plan.pop(0) if use_plan else pick_question(pool, build_exclusion_set(ledger, served_ids))
         if question is None:
             print("No more unseen questions match your filters.")
             break
 
+        # In a mix the counter is pages (an RC passage / MSR set is one), otherwise individual questions.
+        position = len(served_ids) + 1 if use_plan else len(diagnostics_log) + 1
         driver.get(question["url"])
         inject_hud(
             driver,
-            question_index=len(diagnostics_log) + 1,
+            question_index=position,
             total_questions=total,
             remaining_seconds=int(remaining),
             question_id=question["id"],
@@ -260,7 +296,7 @@ def run_questions(driver, settings: dict, pool: List[dict], ledger: UsedQuestion
         )
         install_gcq_interceptor(driver)
         started = time.monotonic()
-        print(f"\nQuestion {len(diagnostics_log) + 1}/{total}: {question.get('title') or question['url']}")
+        print(f"\nQuestion {position}/{total}: {question.get('title') or question['url']}")
 
         answers = collect_page_answers(driver, remaining)
         if not answers:
@@ -306,6 +342,7 @@ def run_questions(driver, settings: dict, pool: List[dict], ledger: UsedQuestion
             "served_ids": list(served_ids),
             "diagnostics_log": diagnostics_log,
             "elapsed_seconds": elapsed_seconds,
+            "plan_ids": [q["id"] for q in plan] if use_plan else None,
         })
 
         wait_for_next(driver)
@@ -401,25 +438,45 @@ def main() -> None:
         clear_active_session()
         section = args.section or prompt_section()
         cfg = PRACTICE_SECTIONS[section]
-        categories = resolve_categories(section, args.categories)
-        bands = resolve_bands(args.bands)
-        total = resolve_count(cfg["official_total"], args.count)
+        mix = parse_mix(section, args.mix)
+        if mix:
+            categories = [name for _n, name, _l in cfg["categories"] if any(m[0] == name for m in mix)]
+            bands = sorted({band for _c, band, _n in mix})
+            total = sum(count for _c, _b, count in mix)
+        else:
+            categories = resolve_categories(section, args.categories)
+            bands = resolve_bands(args.bands)
+            total = resolve_count(cfg["official_total"], args.count)
         budget = prompt_time_budget(total, cfg["official_total"], cfg["official_minutes"] * 60, args.minutes)
         session_id = str(uuid.uuid4())
         settings = {"section": section, "categories": categories, "bands": bands,
-                    "total": total, "time_budget_seconds": budget}
+                    "total": total, "time_budget_seconds": budget,
+                    "mix": [list(m) for m in mix] if mix else None}
         served_ids = set()
         diagnostics_log = []
         elapsed_seconds = 0.0
 
     pool = load_pool(settings)
-    print(f"{len(pool)} question(s) match your filters; {settings['total']} requested, "
-          f"{settings['time_budget_seconds'] // 60} min.")
-    if not pool:
-        print("Nothing to practice with these filters. Pick other types/bands or add CSVs to GMAT_CSV/practice.")
-        return
-
     ledger = UsedQuestionLedger(USED_QUESTIONS_LEDGER_PATH)
+    plan: Optional[List[dict]] = None
+    if settings.get("mix"):
+        if use_resume and resumed.get("plan_ids") is not None:
+            by_id = {q["id"]: q for q in pool}
+            plan = [by_id[i] for i in resumed["plan_ids"] if i in by_id]
+        else:
+            plan = build_plan(pool, settings["mix"], build_exclusion_set(ledger, set()))
+        print(f"{len(plan)} question page(s) drawn for your mix; "
+              f"{settings['time_budget_seconds'] // 60} min. (An RC passage or MSR set is one page.)")
+        if not plan:
+            print("Nothing left to practice for this mix. Change the numbers or add CSVs to GMAT_CSV/practice.")
+            return
+    else:
+        print(f"{len(pool)} question(s) match your filters; {settings['total']} requested, "
+              f"{settings['time_budget_seconds'] // 60} min.")
+        if not pool:
+            print("Nothing to practice with these filters. Pick other types/bands or add CSVs to GMAT_CSV/practice.")
+            return
+
     driver = launch_driver()
     try:
         try:
@@ -427,7 +484,7 @@ def main() -> None:
                 print("Aborting because GMAT Club is unavailable.")
                 return
             elapsed_seconds = run_questions(driver, settings, pool, ledger, session_id, served_ids,
-                                            diagnostics_log, elapsed_seconds)
+                                            diagnostics_log, elapsed_seconds, plan)
             print_summary(settings, diagnostics_log, elapsed_seconds)
             if diagnostics_log:
                 save_report(session_id, settings, diagnostics_log, elapsed_seconds)
