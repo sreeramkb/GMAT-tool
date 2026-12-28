@@ -35,6 +35,7 @@ PRACTICE_RUNNER = PRACTICE_DIR / "run_practice.py"
 PRACTICE_BUILDER = PRACTICE_DIR / "build_practice_bank.py"
 PRACTICE_BANK = PRACTICE_DIR / "questions_practice_v1.json"
 PRACTICE_SESSION = PRACTICE_DIR / "active_practice_session.json"
+PRACTICE_REPORT_SCRIPT = PRACTICE_DIR / "practice_dashboard.py"
 
 # import name -> pip name; the test runs under this same interpreter.
 REQUIRED_MODULES = {
@@ -211,6 +212,7 @@ class App(tk.Tk):
         self.extra_buttons = [
             ttk.Button(actions, text="Build question banks", command=self._on_build_banks),
             ttk.Button(actions, text="Analytics dashboard", command=self._on_dashboard),
+            ttk.Button(actions, text="Practice report", command=self._on_practice_report),
             ttk.Button(actions, text="Score report (CSV)", command=self._on_open_csv),
         ]
         for btn in reversed(self.extra_buttons):
@@ -539,6 +541,10 @@ class App(tk.Tk):
     def _on_dashboard(self) -> None:
         self.jobs = []
         self._launch("Analytics dashboard", [str(ANALYTICS_SCRIPT_PATH)], ROOT_DIR)
+
+    def _on_practice_report(self) -> None:
+        self.jobs = []
+        self._launch("Practice report", [str(PRACTICE_REPORT_SCRIPT)], PRACTICE_DIR)
 
     def _on_open_csv(self) -> None:
         if not MASTER_CSV_PATH.exists():

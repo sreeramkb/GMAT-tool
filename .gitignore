@@ -20,3 +20,4 @@ questions_*_v1.json
 # Practice mode local state
 Practice/used_practice.json
 Practice/active_practice_session.json
+Practice/practice_report.html

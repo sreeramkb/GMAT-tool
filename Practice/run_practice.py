@@ -4,8 +4,9 @@ Practice/run_practice.py — Practice mode for Quant, Verbal and Data Insights.
 Unlike the official test this is not adaptive and has no scoring: you choose the
 section, question types, difficulty bands, question count and a total time
 limit; questions are drawn at random from the Practice bank (built from
-GMAT_CSV/practice by build_practice_bank.py). GMAT Club's normal result is shown
-after each Submit, and a "Next question" button in the HUD moves on. At the end
+GMAT_CSV/practice by build_practice_bank.py). It runs like the official test: the
+HUD countdown runs normally and the next question loads right after Submit. GMAT
+Club's result is not hidden, but it is only visible for a moment. At the end
 you get a right/wrong list (with short question titles), a JSON report and the
 misses are logged on the "Practice" sheet of wrong_questions_master.xlsx.
 
@@ -49,14 +50,10 @@ from engine.exclusion import (  # noqa: E402
     build_exclusion_set,
     filter_available_questions,
 )
-from engine.hud_overlay import (  # noqa: E402
-    inject_hud,
-    pause_hud_timer,
-    read_next_clicked,
-    show_next_button,
-)
+from engine.hud_overlay import inject_hud  # noqa: E402
 from engine.practice_config import BAND_CHOICES, BAND_LABELS, PRACTICE_SECTIONS  # noqa: E402
 from engine.quotas import prompt_time_budget  # noqa: E402
+from practice_dashboard import generate_practice_report  # noqa: E402
 
 QUESTION_BANK_PATH = BASE_DIR / "questions_practice_v1.json"
 USED_QUESTIONS_LEDGER_PATH = BASE_DIR / "used_practice.json"
@@ -68,6 +65,8 @@ PRACTICE_SHEET_NAME = "Practice"
 POLL_SECONDS = 1.0
 PASSAGE_IDLE_TIMEOUT_SECONDS = 180.0  # a multi-question page is finished after this long without a submit
 MAX_QUESTIONS_PER_PAGE = 12
+ANSWER_WAIT_TIMEOUT_SECONDS = 600  # per single question, like the official test; the clock is only checked between questions
+PAGE_WAIT_TIMEOUT_SECONDS = 1500  # per RC passage / MSR set page
 
 
 # ===========================================================================
@@ -223,7 +222,7 @@ def prompt_manual_correctness() -> bool:
 
 
 def collect_page_answers(driver, time_limit_seconds: float) -> List[Tuple[dict, float]]:
-    """Every Submit on the page as (graded entry, monotonic time), until all questions are in or time is up."""
+    """Every Submit on the page as (graded entry, monotonic time), until all questions are in or the ceiling is hit."""
     deadline = time.monotonic() + max(time_limit_seconds, 0)
     answers: List[Tuple[dict, float]] = []
     announced_expected = 0
@@ -251,12 +250,6 @@ def collect_page_answers(driver, time_limit_seconds: float) -> List[Tuple[dict, 
         time.sleep(POLL_SECONDS)
 
     return answers
-
-
-def wait_for_next(driver) -> None:
-    print("Review the result on the page, then click 'Next question' (top-right).")
-    while not read_next_clicked(driver):
-        time.sleep(0.5)
 
 
 # ===========================================================================
@@ -292,21 +285,18 @@ def run_questions(driver, settings: dict, pool: List[dict], ledger: UsedQuestion
             remaining_seconds=int(remaining),
             question_id=question["id"],
             show_bookmark=False,
-            show_next=True,
         )
         install_gcq_interceptor(driver)
         started = time.monotonic()
         print(f"\nQuestion {position}/{total}: {question.get('title') or question['url']}")
 
-        answers = collect_page_answers(driver, remaining)
+        multi = question["delivery_type"] != "single"
+        answers = collect_page_answers(
+            driver, PAGE_WAIT_TIMEOUT_SECONDS if multi else ANSWER_WAIT_TIMEOUT_SECONDS)
         if not answers:
-            print("Time expired before an answer was submitted.")
+            print("No answer was submitted - ending the session.")
             break
 
-        pause_hud_timer(driver)
-        show_next_button(driver)
-
-        multi = question["delivery_type"] != "single"
         base_count = len(diagnostics_log)
         previous = started
         for number, (entry, stamp) in enumerate(answers, start=1):
@@ -344,8 +334,6 @@ def run_questions(driver, settings: dict, pool: List[dict], ledger: UsedQuestion
             "elapsed_seconds": elapsed_seconds,
             "plan_ids": [q["id"] for q in plan] if use_plan else None,
         })
-
-        wait_for_next(driver)
 
     return elapsed_seconds
 
@@ -488,6 +476,7 @@ def main() -> None:
             print_summary(settings, diagnostics_log, elapsed_seconds)
             if diagnostics_log:
                 save_report(session_id, settings, diagnostics_log, elapsed_seconds)
+                generate_practice_report(open_in_browser=True)
             clear_active_session()
         except NoSuchWindowException:
             print("Chrome window was closed. The session is saved - start Practice again to resume it.")
